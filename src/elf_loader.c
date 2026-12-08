@@ -475,6 +475,28 @@ seL4_CPtr elf_create_vspace(seL4_BootInfo *bi, ferrix_proc_t *p)
     return pml4;
 }
 
+int elf_unmap_pages(ferrix_proc_t *p, seL4_Word vaddr, seL4_Word len)
+{
+    if (p == NULL || len == 0) return -1;
+    seL4_Word end = vaddr + len;
+    if (end < vaddr) return -1;
+
+    int removed = 0;
+    for (int i = 0; i < p->reg_count; ) {
+        seL4_Word pv = p->reg[i].vaddr;
+        if (pv < vaddr || pv >= end) { i++; continue; }
+
+        seL4_X86_Page_Unmap(p->reg[i].frame);
+        ferrix_free_slot(p->reg[i].frame);
+        ferrix_free_slot(p->reg[i].alias);
+        p->reg[i] = p->reg[p->reg_count - 1];
+        p->reg_count--;
+        removed++;
+    }
+    if (p->heap_top > vaddr && p->heap_top <= end) p->heap_top = vaddr;
+    return removed;
+}
+
 int elf_map_zero_pages(seL4_BootInfo *bi, ferrix_proc_t *p,
                        seL4_Word top_vaddr, seL4_Word num_pages)
 {

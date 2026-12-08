@@ -25,6 +25,7 @@
 
 #include "elf_loader.h"
 #include "vga.h"
+#include "xhci.h"
 
 /* Embedded ELF images (see hello_embed.S / dinit_embed.S / halt_embed.S). */
 extern const uint8_t hello_elf_start[];
@@ -50,6 +51,16 @@ static void ferrix_debug_put_hex(seL4_Word v)
     for (int i = 15; i >= 0; i--) {
         seL4_DebugPutChar(digits[(v >> (i * 4)) & 0xf]);
     }
+}
+
+static void ferrix_debug_put_dec(uint64_t v)
+{
+    char buf[21];
+    int i = 20;
+    buf[i] = '\0';
+    if (v == 0) buf[--i] = '0';
+    while (v > 0 && i > 0) { buf[--i] = (char)('0' + (v % 10)); v /= 10; }
+    ferrix_debug_puts(&buf[i]);
 }
 
 #ifdef FERRIX_SMOKE_CHILD
@@ -289,6 +300,15 @@ static seL4_Word ferrix_alloc_child_pages(void *ctx, seL4_Word badge,
 
     if (hint == 0) p->heap_top = end;
     return start;
+}
+
+static bool ferrix_unmap_child_pages(void *ctx, seL4_Word badge,
+                                     seL4_Word vaddr, seL4_Word len)
+{
+    (void)ctx;
+    ferrix_proc_t *p = find_proc(badge);
+    if (p == NULL) return false;
+    return elf_unmap_pages(p, vaddr, len) >= 0;
 }
 
 /* arch_prctl(ARCH_SET_FS): write fs_base into the proc's context without
@@ -692,12 +712,72 @@ int main(void)
     burmalda_set_serial_irq_notif(irq_slot);
     burmalda_set_serial_irq_slot(irq_slot);
 
+    /* Keyboard (ISA IRQ1) shares the serial notification: one Recv wakes
+     * burmalda, which acks both handlers and drains the PS/2 controller.
+     * A failure here is not fatal - fsh polls read(0) anyway. */
+    seL4_CPtr kbd_irq_slot = alloc_slot(bi);
+    irq_err = seL4_IRQControl_GetIOAPIC(irq_ctrl,
+                                        seL4_CapInitThreadCNode, kbd_irq_slot, seL4_WordBits,
+                                        0 /* ioapic */, 1 /* pin */,
+                                        0 /* level: edge */, 0 /* polarity: active-high */,
+                                        1 /* vector */);
+    if (irq_err != seL4_NoError) {
+        ferrix_debug_puts("ferrix-init: IRQ1 unavailable, keyboard poll-only\n");
+    } else {
+        err = seL4_IRQHandler_SetNotification(kbd_irq_slot, serial_irq_notif);
+        if (err != seL4_NoError) {
+            return fail("kbd IRQ set notification", err);
+        }
+        seL4_IRQHandler_Ack(kbd_irq_slot);
+        burmalda_set_kbd_irq_slot(kbd_irq_slot);
+        ferrix_debug_puts("ferrix-init: keyboard IRQ1 ready\n");
+    }
+
+
+    /* USB: modern boards have no PS/2 port, so the keyboard only works
+     * through xHCI.  Bring it up before the POSIX personality starts;
+     * a failure is not fatal because PS/2 and serial may still work. */
+    seL4_CPtr usb_irq_slot = alloc_slot(bi);
+    if (ferrix_usb_init(bi, irq_ctrl, serial_irq_notif, usb_irq_slot) == 0) {
+        ferrix_debug_puts("ferrix-init: USB keyboard ready\n");
+        if (ferrix_usb_irq_slot() != seL4_CapNull) {
+            burmalda_set_usb_irq_slot(ferrix_usb_irq_slot());
+        }
+    } else {
+        ferrix_debug_puts("ferrix-init: no USB keyboard\n");
+    }
+
     ferrix_debug_puts("ferrix-init: fault endpoint ready\n");
     ferrix_debug_puts("ferrix-init: handing off to burmalda POSIX personality\n");
+
+    /* The kernel calibrates the TSC in tsc_init() and publishes it in the
+     * extra bootinfo as MHz.  burmalda otherwise assumes 1 tick == 1 ns,
+     * which makes dinit's wall-clock timeouts wrong by a large factor. */
+    {
+        seL4_Word base = (seL4_Word)bi + seL4_BootInfoFrameSize;
+        seL4_Word end  = base + bi->extraLen;
+        for (seL4_Word p = base;
+             p + sizeof(seL4_BootInfoHeader) <= end; ) {
+            seL4_BootInfoHeader *h = (seL4_BootInfoHeader *)p;
+            if (h->len < sizeof(seL4_BootInfoHeader) || p + h->len > end) break;
+            if (h->id == SEL4_BOOTINFO_HEADER_X86_TSC_FREQ) {
+                uint32_t mhz = *(uint32_t *)(p + sizeof(seL4_BootInfoHeader));
+                if (mhz != 0) {
+                    burmalda_set_time_base((uint64_t)mhz * 1000000ULL);
+                    ferrix_debug_puts("ferrix-init: TSC ");
+                    ferrix_debug_put_dec(mhz);
+                    ferrix_debug_puts(" MHz\n");
+                }
+            }
+            if (h->id == 0) break;
+            p += h->len;
+        }
+    }
 
     burmalda_set_child_mem_reader(ferrix_child_mem_read, bi);
     burmalda_set_child_mem_writer(ferrix_child_mem_write, bi);
     burmalda_set_page_allocator(ferrix_alloc_child_pages, bi);
+    burmalda_set_page_unmapper(ferrix_unmap_child_pages, bi);
     burmalda_set_fs_base_hook(ferrix_set_fs_base, bi);
     burmalda_set_write_ctx_hook(ferrix_write_ctx, bi);
     burmalda_set_spawn_hook(ferrix_spawn, bi);
@@ -707,10 +787,6 @@ int main(void)
     burmalda_set_reap_hook(ferrix_reap, bi);
     burmalda_set_terminate_hook(ferrix_terminate, bi);
 
-    /* No calibrated time source is available (port I/O requires
-     * CONFIG_IOPORT support); burmalda runs its clock uncalibrated
-     * (1 TSC tick == 1 ns), which stays monotonic and good enough for
-     * dasynq's timeout machinery. */
     burmalda_run(_fault_ep, reply_obj);
 
     /* UNREACHABLE */

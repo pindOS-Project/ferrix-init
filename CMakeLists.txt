@@ -27,6 +27,10 @@ add_executable(ferrix_init
     src/main.c
     src/elf_loader.c
     src/vga.c
+    src/devmap.c
+    src/pci.c
+    src/iommu.c
+    src/xhci.c
     src/hello_embed.S
     src/dinit_embed.S
     src/halt_embed.S
@@ -68,6 +72,7 @@ set_source_files_properties(src/idle_embed.S PROPERTIES
 set(FSH_ELF_FILE "${CMAKE_CURRENT_LIST_DIR}/../test-elf/fsh.elf")
 set_source_files_properties(src/fsh_embed.S PROPERTIES
     COMPILE_DEFINITIONS "FSH_ELF_PATH=\"${FSH_ELF_FILE}\""
+    OBJECT_DEPENDS "${FSH_ELF_FILE}"
 )
 
 # rootfs_embed.S embeds the RAM-FS seed archive (newc cpio) built from

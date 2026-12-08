@@ -187,6 +187,9 @@ ferrix_proc_t *ferrix_proc_alloc(seL4_Word badge, seL4_Word parent_badge);
 seL4_CPtr elf_create_vspace(seL4_BootInfo *bi, ferrix_proc_t *p);
 
 /* Map zeroed RW pages ending at `top_vaddr` (exclusive). */
+/* Unmap and free every registered frame in [vaddr, vaddr+len). */
+int elf_unmap_pages(ferrix_proc_t *p, seL4_Word vaddr, seL4_Word len);
+
 int elf_map_zero_pages(seL4_BootInfo *bi, ferrix_proc_t *p,
                        seL4_Word top_vaddr, seL4_Word num_pages);
 
